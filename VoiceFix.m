@@ -32,7 +32,7 @@
 #import <string.h>
 
 static NSString *const kVFMarkerName = @"dshVoiceFix.log";
-static const char *kVFVersion = "1.1.0";
+static const char *kVFVersion = "1.1.1";
 
 static void VFLog(NSString *fmt, ...) {
   va_list ap;
@@ -130,6 +130,9 @@ static void (*gOrigConnect)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioFormat
 static void (*gOrigConnectBus)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioNodeBus, AVAudioNodeBus,
                                AVAudioFormat *);
 
+// 最近一次给播放节点连接时实际用的格式，节点自己报不出格式时拿它兜底。
+static AVAudioFormat *gLastPlayerFormat = nil;
+
 // 给这次连接挑一个引擎能接受的格式。
 static AVAudioFormat *VFResolveConnectFormat(AVAudioEngine *engine, AVAudioNode *dest,
                                              AVAudioFormat *format) {
@@ -166,6 +169,9 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
 
   @try {
     gOrigConnect(self, _cmd, n1, n2, use);
+    if ([n1 isKindOfClass:objc_getClass("AVAudioPlayerNode")] && n2 == self.mainMixerNode) {
+      gLastPlayerFormat = use;
+    }
     return;
   } @catch (NSException *e) {
     VFLog(@"connect 抛异常 %@: %@", e.name, e.reason);
@@ -175,6 +181,12 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
     @try {
       gOrigConnect(self, _cmd, n1, n2, nil);
       VFLog(@"connect 用 nil 格式重试成功");
+      if ([n1 isKindOfClass:objc_getClass("AVAudioPlayerNode")] && n2 == self.mainMixerNode) {
+        @try {
+          gLastPlayerFormat = [n1 outputFormatForBus:0];
+        } @catch (__unused NSException *e2) {
+        }
+      }
       return;
     } @catch (NSException *e2) {
       VFLog(@"connect nil 重试失败: %@", e2.reason);
@@ -260,6 +272,7 @@ static AVAudioPCMBuffer *VFFixBuffer(AVAudioPlayerNode *node, AVAudioPCMBuffer *
   if (!buf || !node) return buf;
   @try {
     AVAudioFormat *dst = [node outputFormatForBus:0];
+    if (!VFFormatUsable(dst)) dst = gLastPlayerFormat;
     if (!VFFormatUsable(dst)) return buf;
     if (dst.sampleRate == buf.format.sampleRate && dst.channelCount == buf.format.channelCount) {
       return buf;
