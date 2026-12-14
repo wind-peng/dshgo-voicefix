@@ -34,10 +34,12 @@ jobs:
             -o TrollVoiceFix.dylib \
             VoiceFix.m \
             -framework AVFAudio -framework AVFoundation -framework Foundation \
+            -Wl,-needed_framework,AVFAudio \
             -Wl,-dead_strip
           codesign -f -s - TrollVoiceFix.dylib
           echo "--- lipo ---"; lipo -info TrollVoiceFix.dylib
           echo "--- otool -L ---"; otool -L TrollVoiceFix.dylib
+          echo "--- init sections ---"; otool -l TrollVoiceFix.dylib | grep -cE "init_offsets|mod_init_func"
           echo "--- codesign ---"; codesign -dv TrollVoiceFix.dylib 2>&1 || true
           echo "--- constructors ---"; nm -m TrollVoiceFix.dylib | grep -i modify || true
           ls -l TrollVoiceFix.dylib
