@@ -1,0 +1,53 @@
+name: build-dylib
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Dump scheduleBuffer selectors from SDK header
+        run: |
+          H="$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioPlayerNode.h"
+          echo "header: $H"
+          grep -n "scheduleBuffer" "$H" || true
+
+      - name: Build arm64 dylib
+        run: |
+          set -euo pipefail
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -O2 -fobjc-arc -fblocks \
+            -isysroot "$SDK" \
+            -dynamiclib \
+            -install_name @executable_path/TrollVoiceFix.dylib \
+            -o TrollVoiceFix.dylib \
+            VoiceFix.m \
+            -framework AVFAudio -framework AVFoundation -framework Foundation
+          echo "--- lipo ---"
+          lipo -info TrollVoiceFix.dylib
+          echo "--- otool -L ---"
+          otool -L TrollVoiceFix.dylib
+          echo "--- symbols ---"
+          nm -gU TrollVoiceFix.dylib | head -20 || true
+          ls -l TrollVoiceFix.dylib
+          shasum -a 256 TrollVoiceFix.dylib | tee TrollVoiceFix.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TrollVoiceFix
+          path: |
+            TrollVoiceFix.dylib
+            TrollVoiceFix.sha256
