@@ -368,6 +368,15 @@ static void vf_sched4(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, AV
 
 #pragma mark - 安装
 
+static BOOL VFSwizzle(Class cls, SEL sel, IMP replacement, void **outOriginal) {
+  if (!cls || !sel) return NO;
+  Method m = class_getInstanceMethod(cls, sel);
+  if (!m) return NO;
+  if (outOriginal) *outOriginal = (void *)method_getImplementation(m);
+  method_setImplementation(m, replacement);
+  return YES;
+}
+
 static BOOL VFInstall(void) {
   BOOL ok = YES;
 
