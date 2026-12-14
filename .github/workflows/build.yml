@@ -7,41 +7,39 @@ on:
 
 jobs:
   build:
-    runs-on: macos-13
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
 
-      - name: Show toolchain
+      - name: Toolchain
         run: |
+          sw_vers
           xcodebuild -version
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK=$SDK"
           xcrun --sdk iphoneos --show-sdk-version
+          grep -c "scheduleBuffer" "$SDK/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioPlayerNode.h"
 
-      - name: Dump scheduleBuffer selectors from SDK header
-        run: |
-          H="$(xcrun --sdk iphoneos --show-sdk-path)/System/Library/Frameworks/AVFAudio.framework/Headers/AVAudioPlayerNode.h"
-          echo "header: $H"
-          grep -n "scheduleBuffer" "$H" || true
-
-      - name: Build arm64 dylib
+      - name: Build TrollVoiceFix.dylib
         run: |
           set -euo pipefail
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           xcrun --sdk iphoneos clang \
             -arch arm64 \
-            -miphoneos-version-min=15.0 \
-            -O2 -fobjc-arc -fblocks \
+            -target arm64-apple-ios14.0 \
             -isysroot "$SDK" \
+            -O2 -fobjc-arc -fblocks -fvisibility=hidden \
             -dynamiclib \
-            -install_name @executable_path/TrollVoiceFix.dylib \
+            -install_name @executable_path/Frameworks/TrollVoiceFix.dylib \
             -o TrollVoiceFix.dylib \
             VoiceFix.m \
-            -framework AVFAudio -framework AVFoundation -framework Foundation
-          echo "--- lipo ---"
-          lipo -info TrollVoiceFix.dylib
-          echo "--- otool -L ---"
-          otool -L TrollVoiceFix.dylib
-          echo "--- symbols ---"
-          nm -gU TrollVoiceFix.dylib | head -20 || true
+            -framework AVFAudio -framework AVFoundation -framework Foundation \
+            -Wl,-dead_strip
+          codesign -f -s - TrollVoiceFix.dylib
+          echo "--- lipo ---"; lipo -info TrollVoiceFix.dylib
+          echo "--- otool -L ---"; otool -L TrollVoiceFix.dylib
+          echo "--- codesign ---"; codesign -dv TrollVoiceFix.dylib 2>&1 || true
+          echo "--- constructors ---"; nm -m TrollVoiceFix.dylib | grep -i modify || true
           ls -l TrollVoiceFix.dylib
           shasum -a 256 TrollVoiceFix.dylib | tee TrollVoiceFix.sha256
 
@@ -51,3 +49,4 @@ jobs:
           path: |
             TrollVoiceFix.dylib
             TrollVoiceFix.sha256
+          if-no-files-found: error

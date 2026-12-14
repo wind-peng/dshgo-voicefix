@@ -1,37 +1,38 @@
-// dshVoiceFix - runtime patch for the dsh-Go iOS voice-call crash.
+// TrollVoiceFix — dsh-Go (Runner) iOS 语音通话闪退运行时修复
 //
-// Crash chain (Runner-*.ips):
+// 崩溃链（Runner-*.ips）:
 //   -[AVAudioEngine connect:to:format:]
 //     -> AVAudioPlayerNodeImpl::SetOutputFormat
 //     -> AUInterfaceBaseV3::SetFormat
-//     -> AVAE_RaiseException / _AVAE_CheckSuccessAndNoNSError
-//     -> main thread NSException -> std::terminate -> abort (SIGABRT)
+//     -> AVAE_RaiseException (_AVAE_CheckSuccessAndNoNSError)
+//     -> 主线程 NSException 未捕获 -> std::terminate -> abort (SIGABRT)
 //
-// VoiceChannel.swift open(_:) builds the format straight from the TTS rate
-// (e.g. 16 kHz / 1 ch / Int16) and connects the player node to
-// mainMixerNode with that format. In call mode the mixer already runs on
-// the hardware format (48 kHz), the engine refuses the mismatch and throws.
+// VoiceChannel.open(_:) 用 TTS 自己的格式直接连混音器:
+//   AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)
+//   engine.connect(player, to: engine.mainMixerNode, format: format)
+// 通话模式下引擎带 voice processing，混音器跑在硬件格式（48 kHz 立体声），
+// 两边采样率/声道对不上，AVAE 断言失败抛 NSException。
 //
-// Patch:
-//   1. -[AVAudioEngine connect:to:format:]  remaps a mismatched / invalid
-//      format to the mixer's real output format (and never lets the
-//      exception escape).
-//   2. -[AVAudioPlayerNode scheduleBuffer:...] converts the caller's PCM
-//      buffer (16 kHz mono ...) to the player node's actual output format
-//      with AVAudioConverter, so scheduling does not assert either.
+// 本 dylib 做四件事:
+//   1. -[AVAudioEngine connect:to:format:] / connect:to:fromBus:toBus:format:
+//      连混音器时把格式换成混音器真实输出格式；异常一律拦截，绝不外抛。
+//   2. -[AVAudioPlayerNode scheduleBuffer...] 四个重载：用 AVAudioConverter
+//      把 16 kHz Int16 单声道 PCM 转成节点实际输出格式再入队，异常拦截。
+//   3. -[AVAudioEngine startAndReturnError:] 拦截 AVAE 抛出的 NSException，
+//      转成 NSError 返回，避免二次闪退。
+//   4. 全过程写日志到沙盒 tmp/dshVoiceFix.log，方便定位。
 //
-// Link: -framework AVFAudio -framework AVFoundation -framework Foundation
+// 链接: -framework AVFAudio -framework AVFoundation -framework Foundation
 
 #import <Foundation/Foundation.h>
 #import <AVFAudio/AVFAudio.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #import <math.h>
 #import <unistd.h>
 #import <string.h>
-#import <ctype.h>
 
 static NSString *const kVFMarkerName = @"dshVoiceFix.log";
+static const char *kVFVersion = "1.1.0";
 
 static void VFLog(NSString *fmt, ...) {
   va_list ap;
@@ -39,104 +40,116 @@ static void VFLog(NSString *fmt, ...) {
   NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
   va_end(ap);
 
-  NSLog(@"[dshVoiceFix] %@", msg);
+  NSLog(@"[TrollVoiceFix] %@", msg);
 
-  NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:kVFMarkerName];
-  NSDateFormatter *df = [[NSDateFormatter alloc] init];
-  df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
-  NSString *line = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:[NSDate date]], msg];
-  NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-  if (!fh) {
-    [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-  } else {
-    @try {
+  @try {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:kVFMarkerName];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [df stringFromDate:[NSDate date]], msg];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+      [line writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    } else {
       [fh seekToEndOfFile];
       [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
       [fh closeFile];
-    } @catch (NSException *e) {
-      (void)e;
     }
+  } @catch (__unused NSException *e) {
   }
 }
 
-#pragma mark - PCM conversion
+#pragma mark - 格式描述与 PCM 转换
 
 static NSString *VFDescribeFormat(AVAudioFormat *f) {
   if (!f) return @"(nil)";
-  return [NSString stringWithFormat:@"%.0fHz/%uch/%d",
-                                    f.sampleRate, (unsigned)f.channelCount, (int)f.commonFormat];
+  return [NSString stringWithFormat:@"%.0fHz/%uch/fmt%ld%@", f.sampleRate,
+                                    (unsigned)f.channelCount, (long)f.commonFormat,
+                                    f.isInterleaved ? @"i" : @"p"];
 }
 
-// Converts src into dst's format. Returns src untouched when no conversion
-// is needed or when the converter fails, so playback degrades instead of
-// throwing.
+static BOOL VFFormatUsable(AVAudioFormat *f) {
+  return f != nil && f.sampleRate > 0 && f.channelCount > 0;
+}
+
+// 把 src 转成 dst 的格式；不需要转或转换失败时原样返回，让上层继续降级而不是崩溃。
 static AVAudioPCMBuffer *VFConvertBuffer(AVAudioPCMBuffer *src, AVAudioFormat *dst) {
-  if (!src || !dst || src.frameLength == 0) return src;
+  if (!src || !VFFormatUsable(dst) || src.frameLength == 0) return src;
 
   AVAudioFormat *sf = src.format;
-  if (!sf) return src;
-  if (sf.sampleRate == dst.sampleRate && sf.channelCount == dst.channelCount) return src;
-
-  AVAudioConverter *conv = [[AVAudioConverter alloc] initFromFormat:sf toFormat:dst];
-  if (!conv) {
-    VFLog(@"no converter %@ -> %@", VFDescribeFormat(sf), VFDescribeFormat(dst));
+  if (!VFFormatUsable(sf)) return src;
+  if (sf.sampleRate == dst.sampleRate && sf.channelCount == dst.channelCount &&
+      sf.commonFormat == dst.commonFormat && sf.isInterleaved == dst.isInterleaved) {
     return src;
   }
 
-  double ratio = dst.sampleRate / sf.sampleRate;
-  AVAudioFrameCount cap = (AVAudioFrameCount)ceil((double)src.frameLength * ratio) + 64;
-  AVAudioPCMBuffer *out = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dst frameCapacity:cap];
-  if (!out) return src;
+  @try {
+    AVAudioConverter *conv = [[AVAudioConverter alloc] initFromFormat:sf toFormat:dst];
+    if (!conv) {
+      VFLog(@"converter 建不出来 %@ -> %@", VFDescribeFormat(sf), VFDescribeFormat(dst));
+      return src;
+    }
 
-  __block BOOL fed = NO;
-  NSError *err = nil;
-  AVAudioConverterOutputStatus st =
-      [conv convertToBuffer:out
-                      error:&err
-          withInputFromBlock:^AVAudioBuffer *_Nullable(AVAudioPacketCount inNumberOfPackets,
-                                                      AVAudioConverterInputStatus *_Nonnull outStatus) {
-            if (fed) {
-              *outStatus = AVAudioConverterInputStatus_EndOfStream;
-              return nil;
-            }
-            fed = YES;
-            *outStatus = AVAudioConverterInputStatus_HaveData;
-            return src;
-          }];
+    double ratio = dst.sampleRate / sf.sampleRate;
+    AVAudioFrameCount cap = (AVAudioFrameCount)ceil((double)src.frameLength * ratio) + 64;
+    AVAudioPCMBuffer *out = [[AVAudioPCMBuffer alloc] initWithPCMFormat:dst frameCapacity:cap];
+    if (!out) return src;
 
-  if ((st == AVAudioConverterOutputStatus_HaveData || st == AVAudioConverterOutputStatus_EndOfStream) &&
-      out.frameLength > 0) {
-    VFLog(@"converted %u frames %@ -> %u frames %@", (unsigned)src.frameLength, VFDescribeFormat(sf),
-          (unsigned)out.frameLength, VFDescribeFormat(dst));
-    return out;
+    __block BOOL fed = NO;
+    NSError *err = nil;
+    AVAudioConverterOutputStatus st =
+        [conv convertToBuffer:out
+                        error:&err
+            withInputFromBlock:^AVAudioBuffer *_Nullable(AVAudioPacketCount inNumberOfPackets,
+                                                        AVAudioConverterInputStatus *_Nonnull outStatus) {
+              (void)inNumberOfPackets;
+              if (fed) {
+                *outStatus = AVAudioConverterInputStatus_EndOfStream;
+                return nil;
+              }
+              fed = YES;
+              *outStatus = AVAudioConverterInputStatus_HaveData;
+              return src;
+            }];
+
+    if ((st == AVAudioConverterOutputStatus_HaveData ||
+         st == AVAudioConverterOutputStatus_EndOfStream) &&
+        out.frameLength > 0) {
+      return out;
+    }
+    VFLog(@"转换失败 status=%ld err=%@", (long)st, err.localizedDescription);
+  } @catch (NSException *e) {
+    VFLog(@"转换抛异常: %@", e.reason);
   }
-
-  VFLog(@"conversion failed status=%ld error=%@", (long)st, err);
   return src;
 }
 
-#pragma mark - AVAudioEngine connect hooks
+#pragma mark - AVAudioEngine connect 拦截
 
 static void (*gOrigConnect)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioFormat *);
 static void (*gOrigConnectBus)(id, SEL, AVAudioNode *, AVAudioNode *, AVAudioNodeBus, AVAudioNodeBus,
                                AVAudioFormat *);
 
-// Picks a format the engine will accept for this connection.
-static AVAudioFormat *VFResolveConnectFormat(AVAudioEngine *engine, AVAudioNode *dest, AVAudioFormat *format) {
-  if (!format) return nil;
-  if (format.sampleRate <= 0 || format.channelCount == 0) {
-    VFLog(@"connect: dropping invalid format %@", VFDescribeFormat(format));
+// 给这次连接挑一个引擎能接受的格式。
+static AVAudioFormat *VFResolveConnectFormat(AVAudioEngine *engine, AVAudioNode *dest,
+                                             AVAudioFormat *format) {
+  BOOL intoMixer = (dest == engine.mainMixerNode);
+  if (!intoMixer) return format;
+  if (!VFFormatUsable(format)) {
+    VFLog(@"connect 目标混音器，格式无效 %@，改为 nil", VFDescribeFormat(format));
     return nil;
   }
 
-  BOOL intoMixer = (dest == engine.mainMixerNode || dest == engine.outputNode);
-  if (!intoMixer) return format;
-
-  AVAudioFormat *hw = [engine.mainMixerNode outputFormatForBus:0];
-  if (!hw || hw.sampleRate <= 0 || hw.channelCount == 0) return format;
+  AVAudioFormat *hw = nil;
+  @try {
+    hw = [engine.mainMixerNode outputFormatForBus:0];
+  } @catch (NSException *e) {
+    VFLog(@"取混音器输出格式失败: %@", e.reason);
+  }
+  if (!VFFormatUsable(hw)) return format;
 
   if (hw.sampleRate != format.sampleRate || hw.channelCount != format.channelCount) {
-    VFLog(@"connect: remap %@ -> mixer hardware %@", VFDescribeFormat(format), VFDescribeFormat(hw));
+    VFLog(@"connect 格式改写 %@ -> 混音器 %@", VFDescribeFormat(format), VFDescribeFormat(hw));
     return hw;
   }
   return format;
@@ -147,8 +160,7 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
   AVAudioFormat *use = format;
   @try {
     use = VFResolveConnectFormat(self, n2, format);
-  } @catch (NSException *e) {
-    VFLog(@"resolve threw: %@", e.reason);
+  } @catch (__unused NSException *e) {
     use = format;
   }
 
@@ -156,14 +168,23 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
     gOrigConnect(self, _cmd, n1, n2, use);
     return;
   } @catch (NSException *e) {
-    VFLog(@"connect threw (%@): %@", e.name, e.reason);
+    VFLog(@"connect 抛异常 %@: %@", e.name, e.reason);
+  }
+
+  if (use != nil) {
+    @try {
+      gOrigConnect(self, _cmd, n1, n2, nil);
+      VFLog(@"connect 用 nil 格式重试成功");
+      return;
+    } @catch (NSException *e2) {
+      VFLog(@"connect nil 重试失败: %@", e2.reason);
+    }
   }
 
   @try {
-    gOrigConnect(self, _cmd, n1, n2, nil);
-    VFLog(@"connect: recovered with nil format");
-  } @catch (NSException *e2) {
-    VFLog(@"connect: recovery failed too: %@", e2.reason);
+    gOrigConnect(self, _cmd, n1, n2, format);
+  } @catch (__unused NSException *e3) {
+    VFLog(@"connect 全部失败，已拦截，不让它 abort");
   }
 }
 
@@ -172,7 +193,7 @@ static void vf_connectBus(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudi
   AVAudioFormat *use = format;
   @try {
     use = VFResolveConnectFormat(self, n2, format);
-  } @catch (NSException *e) {
+  } @catch (__unused NSException *e) {
     use = format;
   }
 
@@ -180,17 +201,43 @@ static void vf_connectBus(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudi
     gOrigConnectBus(self, _cmd, n1, n2, fromBus, toBus, use);
     return;
   } @catch (NSException *e) {
-    VFLog(@"connect bus threw (%@): %@", e.name, e.reason);
+    VFLog(@"connectBus 抛异常: %@", e.reason);
   }
 
   @try {
     gOrigConnectBus(self, _cmd, n1, n2, fromBus, toBus, nil);
+    VFLog(@"connectBus 用 nil 格式重试成功");
+    return;
   } @catch (NSException *e2) {
-    VFLog(@"connect bus recovery failed: %@", e2.reason);
+    VFLog(@"connectBus nil 重试失败: %@", e2.reason);
+  }
+
+  @try {
+    gOrigConnectBus(self, _cmd, n1, n2, fromBus, toBus, format);
+  } @catch (__unused NSException *e3) {
+    VFLog(@"connectBus 全部失败，已拦截");
   }
 }
 
-#pragma mark - AVAudioPlayerNode scheduleBuffer hooks
+#pragma mark - AVAudioEngine start 拦截
+
+static BOOL (*gOrigStart)(id, SEL, NSError **);
+
+static BOOL vf_start(AVAudioEngine *self, SEL _cmd, NSError **error) {
+  @try {
+    return gOrigStart(self, _cmd, error);
+  } @catch (NSException *e) {
+    VFLog(@"engine start 抛异常: %@", e.reason);
+    if (error) {
+      *error = [NSError errorWithDomain:@"TrollVoiceFix"
+                                   code:-1
+                               userInfo:@{NSLocalizedDescriptionKey: e.reason ?: @"AVAudioEngine start failed"}];
+    }
+    return NO;
+  }
+}
+
+#pragma mark - AVAudioPlayerNode scheduleBuffer 拦截
 
 typedef void (^VFVoidBlock)(void);
 typedef void (^VFCallbackBlock)(AVAudioPlayerNodeCompletionCallbackType);
@@ -208,94 +255,143 @@ static VFSched2 gSched2;
 static VFSched3 gSched3;
 static VFSched4 gSched4;
 
-// The player's output format is fixed by the connection we just remapped,
-// so every scheduled buffer has to be expressed in that format.
+// 入队缓冲必须和连接时用的格式一致，否则 scheduleBuffer 里也会断言。
 static AVAudioPCMBuffer *VFFixBuffer(AVAudioPlayerNode *node, AVAudioPCMBuffer *buf) {
   if (!buf || !node) return buf;
   @try {
     AVAudioFormat *dst = [node outputFormatForBus:0];
-    if (!dst || dst.sampleRate <= 0 || dst.channelCount == 0) return buf;
-    return VFConvertBuffer(buf, dst);
+    if (!VFFormatUsable(dst)) return buf;
+    if (dst.sampleRate == buf.format.sampleRate && dst.channelCount == buf.format.channelCount) {
+      return buf;
+    }
+    AVAudioPCMBuffer *converted = VFConvertBuffer(buf, dst);
+    if (converted != buf) {
+      VFLog(@"buffer 转换 %@ -> %@ (%u -> %u 帧)", VFDescribeFormat(buf.format),
+            VFDescribeFormat(dst), (unsigned)buf.frameLength, (unsigned)converted.frameLength);
+    }
+    return converted;
   } @catch (NSException *e) {
-    VFLog(@"fix buffer threw: %@", e.reason);
+    VFLog(@"取节点格式失败: %@", e.reason);
     return buf;
   }
 }
 
 static void vf_sched1(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, VFVoidBlock h) {
-  gSched1(self, _cmd, VFFixBuffer(self, b), h);
+  AVAudioPCMBuffer *fixed = VFFixBuffer(self, b);
+  @try {
+    gSched1(self, _cmd, fixed, h);
+    return;
+  } @catch (NSException *e) {
+    VFLog(@"scheduleBuffer1 抛异常: %@", e.reason);
+  }
+  if (fixed != b) {
+    @try {
+      gSched1(self, _cmd, b, h);
+      VFLog(@"scheduleBuffer1 回退原始 buffer 成功");
+    } @catch (NSException *e2) {
+      VFLog(@"scheduleBuffer1 回退也失败: %@", e2.reason);
+    }
+  }
 }
 
 static void vf_sched2(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b,
                       AVAudioPlayerNodeCompletionCallbackType t, VFCallbackBlock h) {
-  gSched2(self, _cmd, VFFixBuffer(self, b), t, h);
+  AVAudioPCMBuffer *fixed = VFFixBuffer(self, b);
+  @try {
+    gSched2(self, _cmd, fixed, t, h);
+    return;
+  } @catch (NSException *e) {
+    VFLog(@"scheduleBuffer2 抛异常: %@", e.reason);
+  }
+  if (fixed != b) {
+    @try {
+      gSched2(self, _cmd, b, t, h);
+      VFLog(@"scheduleBuffer2 回退原始 buffer 成功");
+    } @catch (NSException *e2) {
+      VFLog(@"scheduleBuffer2 回退也失败: %@", e2.reason);
+    }
+  }
 }
 
 static void vf_sched3(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, AVAudioTime *when,
                       AVAudioPlayerNodeBufferOptions opts, VFVoidBlock h) {
-  gSched3(self, _cmd, VFFixBuffer(self, b), when, opts, h);
+  AVAudioPCMBuffer *fixed = VFFixBuffer(self, b);
+  @try {
+    gSched3(self, _cmd, fixed, when, opts, h);
+    return;
+  } @catch (NSException *e) {
+    VFLog(@"scheduleBuffer3 抛异常: %@", e.reason);
+  }
+  if (fixed != b) {
+    @try {
+      gSched3(self, _cmd, b, when, opts, h);
+      VFLog(@"scheduleBuffer3 回退原始 buffer 成功");
+    } @catch (NSException *e2) {
+      VFLog(@"scheduleBuffer3 回退也失败: %@", e2.reason);
+    }
+  }
 }
 
 static void vf_sched4(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, AVAudioTime *when,
-                      AVAudioPlayerNodeBufferOptions opts,
-                      AVAudioPlayerNodeCompletionCallbackType t, VFCallbackBlock h) {
-  gSched4(self, _cmd, VFFixBuffer(self, b), when, opts, t, h);
+                      AVAudioPlayerNodeBufferOptions opts, AVAudioPlayerNodeCompletionCallbackType t,
+                      VFCallbackBlock h) {
+  AVAudioPCMBuffer *fixed = VFFixBuffer(self, b);
+  @try {
+    gSched4(self, _cmd, fixed, when, opts, t, h);
+    return;
+  } @catch (NSException *e) {
+    VFLog(@"scheduleBuffer4 抛异常: %@", e.reason);
+  }
+  if (fixed != b) {
+    @try {
+      gSched4(self, _cmd, b, when, opts, t, h);
+      VFLog(@"scheduleBuffer4 回退原始 buffer 成功");
+    } @catch (NSException *e2) {
+      VFLog(@"scheduleBuffer4 回退也失败: %@", e2.reason);
+    }
+  }
 }
 
-#pragma mark - install
+#pragma mark - 安装
 
 static BOOL VFSwizzle(Class cls, SEL sel, IMP replacement, void **outOriginal) {
+  if (!cls || !sel) return NO;
   Method m = class_getInstanceMethod(cls, sel);
   if (!m) return NO;
-  IMP original = method_getImplementation(m);
-  if (outOriginal) *outOriginal = (void *)original;
-  const char *types = method_getTypeEncoding(m);
-  BOOL ok = class_addMethod(cls, sel, replacement, types);
-  if (!ok) {
-    // Method exists on this class already: swap its implementation.
-    class_replaceMethod(cls, sel, replacement, types);
-  }
+  if (outOriginal) *outOriginal = (void *)method_getImplementation(m);
+  method_setImplementation(m, replacement);
   return YES;
 }
 
-__attribute__((constructor)) static void dshVoiceFixInit(void) {
-  VFLog(@"loaded, version 1.0.0, pid %d", (int)getpid());
+__attribute__((constructor)) static void TrollVoiceFixInit(void) {
+  VFLog(@"TrollVoiceFix %s 已加载 pid=%d", kVFVersion, (int)getpid());
 
   Class engineCls = objc_getClass("AVAudioEngine");
   if (engineCls) {
-    VFSwizzle(engineCls, @selector(connect:to:format:), (IMP)vf_connect, (void **)&gOrigConnect);
-    VFSwizzle(engineCls, @selector(connect:to:fromBus:toBus:format:), (IMP)vf_connectBus,
-              (void **)&gOrigConnectBus);
+    BOOL a = VFSwizzle(engineCls, @selector(connect:to:format:), (IMP)vf_connect,
+                       (void **)&gOrigConnect);
+    BOOL b = VFSwizzle(engineCls, @selector(connect:to:fromBus:toBus:format:), (IMP)vf_connectBus,
+                       (void **)&gOrigConnectBus);
+    BOOL c = VFSwizzle(engineCls, @selector(startAndReturnError:), (IMP)vf_start,
+                       (void **)&gOrigStart);
+    VFLog(@"AVAudioEngine hook connect=%d connectBus=%d start=%d", a, b, c);
   } else {
-    VFLog(@"AVAudioEngine missing");
+    VFLog(@"找不到 AVAudioEngine");
   }
 
   Class playerCls = objc_getClass("AVAudioPlayerNode");
   if (playerCls) {
-    unsigned int count = 0;
-    Method *list = class_copyMethodList(playerCls, &count);
-    for (unsigned int i = 0; i < count; i++) {
-      const char *name = sel_getName(method_getName(list[i]));
-      if (strncmp(name, "scheduleBuffer", 14) != 0) continue;
-      VFLog(@"found %s (%s)", name, method_getTypeEncoding(list[i]));
-    }
-    free(list);
-
-    VFSwizzle(playerCls, @selector(scheduleBuffer:completionHandler:), (IMP)vf_sched1,
-              (void **)&gSched1);
-    VFSwizzle(playerCls, @selector(scheduleBuffer:completionCallbackType:completionHandler:),
-              (IMP)vf_sched2, (void **)&gSched2);
-    VFSwizzle(playerCls, @selector(scheduleBuffer:atTime:options:completionHandler:), (IMP)vf_sched3,
-              (void **)&gSched3);
-    VFSwizzle(
-        playerCls,
-        @selector(scheduleBuffer:atTime:options:completionCallbackType:completionHandler:),
-        (IMP)vf_sched4, (void **)&gSched4);
+    BOOL s1 = VFSwizzle(playerCls, @selector(scheduleBuffer:completionHandler:), (IMP)vf_sched1,
+                        (void **)&gSched1);
+    BOOL s2 = VFSwizzle(playerCls, @selector(scheduleBuffer:completionCallbackType:completionHandler:),
+                        (IMP)vf_sched2, (void **)&gSched2);
+    BOOL s3 = VFSwizzle(playerCls, @selector(scheduleBuffer:atTime:options:completionHandler:),
+                        (IMP)vf_sched3, (void **)&gSched3);
+    BOOL s4 = VFSwizzle(playerCls,
+                        @selector(scheduleBuffer:atTime:options:completionCallbackType:completionHandler:),
+                        (IMP)vf_sched4, (void **)&gSched4);
+    VFLog(@"AVAudioPlayerNode hook sched1=%d sched2=%d sched3=%d sched4=%d", s1, s2, s3, s4);
   } else {
-    VFLog(@"AVAudioPlayerNode missing");
+    VFLog(@"找不到 AVAudioPlayerNode");
   }
-
-  VFLog(@"hooks: connect=%p connectBus=%p sched1=%p sched2=%p sched3=%p sched4=%p",
-        (void *)gOrigConnect, (void *)gOrigConnectBus, (void *)gSched1, (void *)gSched2,
-        (void *)gSched3, (void *)gSched4);
 }
