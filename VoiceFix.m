@@ -28,6 +28,7 @@
 #import <AVFAudio/AVFAudio.h>
 #import <objc/runtime.h>
 #import <math.h>
+#import <dlfcn.h>
 #import <unistd.h>
 #import <string.h>
 
@@ -367,17 +368,8 @@ static void vf_sched4(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, AV
 
 #pragma mark - 安装
 
-static BOOL VFSwizzle(Class cls, SEL sel, IMP replacement, void **outOriginal) {
-  if (!cls || !sel) return NO;
-  Method m = class_getInstanceMethod(cls, sel);
-  if (!m) return NO;
-  if (outOriginal) *outOriginal = (void *)method_getImplementation(m);
-  method_setImplementation(m, replacement);
-  return YES;
-}
-
-__attribute__((constructor)) static void TrollVoiceFixInit(void) {
-  VFLog(@"TrollVoiceFix %s 已加载 pid=%d", kVFVersion, (int)getpid());
+static BOOL VFInstall(void) {
+  BOOL ok = YES;
 
   Class engineCls = objc_getClass("AVAudioEngine");
   if (engineCls) {
@@ -388,8 +380,10 @@ __attribute__((constructor)) static void TrollVoiceFixInit(void) {
     BOOL c = VFSwizzle(engineCls, @selector(startAndReturnError:), (IMP)vf_start,
                        (void **)&gOrigStart);
     VFLog(@"AVAudioEngine hook connect=%d connectBus=%d start=%d", a, b, c);
+    ok = ok && a && c;
   } else {
     VFLog(@"找不到 AVAudioEngine");
+    ok = NO;
   }
 
   Class playerCls = objc_getClass("AVAudioPlayerNode");
@@ -404,7 +398,33 @@ __attribute__((constructor)) static void TrollVoiceFixInit(void) {
                         @selector(scheduleBuffer:atTime:options:completionCallbackType:completionHandler:),
                         (IMP)vf_sched4, (void **)&gSched4);
     VFLog(@"AVAudioPlayerNode hook sched1=%d sched2=%d sched3=%d sched4=%d", s1, s2, s3, s4);
+    ok = ok && s2;
   } else {
     VFLog(@"找不到 AVAudioPlayerNode");
+    ok = NO;
   }
+
+  return ok;
+}
+
+static void VFRetry(int attempt) {
+  if (VFInstall()) return;
+  if (attempt >= 8) {
+    VFLog(@"放弃安装 hook");
+    return;
+  }
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   VFRetry(attempt + 1);
+                 });
+}
+
+__attribute__((constructor)) static void TrollVoiceFixInit(void) {
+  VFLog(@"TrollVoiceFix %s 已加载 pid=%d", kVFVersion, (int)getpid());
+
+  // 框架还没被加载时先把 AVFAudio 拉起来，保证类已就位。
+  void *h = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_NOW);
+  VFLog(@"dlopen AVFAudio %s", h ? "ok" : "failed");
+
+  if (!VFInstall()) VFRetry(0);
 }
