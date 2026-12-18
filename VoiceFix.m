@@ -34,7 +34,7 @@
 #import <string.h>
 
 static NSString *const kVFMarkerName = @"dshVoiceFix.log";
-static const char *kVFVersion = "1.4.0";
+static const char *kVFVersion = "1.4.1";
 
 static int gVFConvertLogs = 0;
 static int gVFPlayLogs = 0;
@@ -543,6 +543,96 @@ static id VFChannelName(id channel) {
   }
 }
 
+
+// 把外部 TTS 音频解码成 Float32，乘增益 + tanh 软限幅后写成 16-bit WAV。
+// 通话的 voiceChat 音频会话会把普通媒体播放压得很小，这里做一次响度提升。
+static NSData *VFBoostedWavFromURL(NSURL *url) {
+  @try {
+    NSError *err = nil;
+    AVAudioFile *file = [[AVAudioFile alloc] initForReading:url
+                                               commonFormat:AVAudioPCMFormatFloat32
+                                                  interleaved:NO
+                                                        error:&err];
+    if (!file) return nil;
+    AVAudioFormat *fmt = file.processingFormat;
+    double sr = fmt.sampleRate;
+    AVAudioChannelCount ch = fmt.channelCount;
+    if (sr <= 0 || ch == 0 || ch > 2) return nil;
+    const NSUInteger maxFrames = (NSUInteger)(sr * 90.0);
+    const float gain = 3.0f;
+    AVAudioFrameCount cap = 4096;
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:fmt frameCapacity:cap];
+    if (!buf || !buf.floatChannelData) return nil;
+    NSMutableData *pcm = [NSMutableData data];
+    NSUInteger totalFrames = 0;
+    for (;;) {
+      buf.frameLength = 0;
+      NSError *re = nil;
+      BOOL ok = [file readIntoBuffer:buf error:&re];
+      AVAudioFrameCount n = buf.frameLength;
+      if (!ok || n == 0) break;
+      if (totalFrames + n > maxFrames) return nil;
+      totalFrames += n;
+      NSMutableData *chunk = [NSMutableData dataWithLength:(NSUInteger)n * ch * sizeof(int16_t)];
+      int16_t *out = (int16_t *)chunk.mutableBytes;
+      for (AVAudioChannelCount c = 0; c < ch; c++) {
+        const float *src = buf.floatChannelData[c];
+        if (!src) return nil;
+        for (AVAudioFrameCount i = 0; i < n; i++) {
+          float v = tanhf(src[i] * gain);
+          if (v > 0.999f) v = 0.999f;
+          if (v < -0.999f) v = -0.999f;
+          out[i * ch + c] = (int16_t)lrintf(v * 32767.0f);
+        }
+      }
+      [pcm appendData:chunk];
+    }
+    if (totalFrames == 0 || pcm.length == 0) return nil;
+
+    uint32_t sampleRate = (uint32_t)lrint(sr);
+    uint16_t channels = (uint16_t)ch;
+    uint16_t bits = 16;
+    uint32_t byteRate = sampleRate * channels * bits / 8;
+    uint16_t blockAlign = channels * bits / 8;
+    uint32_t dataSize = (uint32_t)pcm.length;
+    uint32_t riffSize = 36 + dataSize;
+    NSMutableData *wav = [NSMutableData dataWithCapacity:44 + pcm.length];
+    [wav appendBytes:"RIFF" length:4];
+    [wav appendBytes:&riffSize length:4];
+    [wav appendBytes:"WAVEfmt " length:8];
+    uint32_t fmtSize = 16;
+    uint16_t audioFormat = 1;
+    [wav appendBytes:&fmtSize length:4];
+    [wav appendBytes:&audioFormat length:2];
+    [wav appendBytes:&channels length:2];
+    [wav appendBytes:&sampleRate length:4];
+    [wav appendBytes:&byteRate length:4];
+    [wav appendBytes:&blockAlign length:2];
+    [wav appendBytes:&bits length:2];
+    [wav appendBytes:"data" length:4];
+    [wav appendBytes:&dataSize length:4];
+    [wav appendData:pcm];
+    return wav;
+  } @catch (NSException *e) {
+    VFLog(@"外部语音响度处理异常: %@", e.reason);
+    return nil;
+  }
+}
+
+static NSString *VFRouteDescription(void) {
+  @try {
+    NSArray<AVAudioSessionPortDescription *> *outs =
+        [AVAudioSession sharedInstance].currentRoute.outputs;
+    NSMutableArray *names = [NSMutableArray array];
+    for (AVAudioSessionPortDescription *p in outs) {
+      [names addObject:p.portType ?: @"?"];
+    }
+    return [names componentsJoinedByString:@","];
+  } @catch (__unused NSException *e) {
+    return @"?";
+  }
+}
+
 @implementation VFCompanionBridge
 
 + (instancetype)shared {
@@ -620,9 +710,18 @@ static id VFChannelName(id channel) {
 
   NSError *err = nil;
   AVAudioPlayer *p = nil;
+  BOOL boosted = NO;
   @try {
     NSURL *url = [NSURL fileURLWithPath:path];
-    p = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&err];
+    NSData *wav = VFBoostedWavFromURL(url);
+    if (wav.length > 44) {
+      p = [[AVAudioPlayer alloc] initWithData:wav error:&err];
+      boosted = (p != nil);
+    }
+    if (!p) {
+      err = nil;
+      p = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&err];
+    }
   } @catch (NSException *e) {
     VFLog(@"外部语音 AVAudioPlayer 初始化异常: %@", e.reason);
   }
@@ -631,6 +730,7 @@ static id VFChannelName(id channel) {
     result(@NO);
     return YES;
   }
+  VFLog(@"外部语音 route=%@ boosted=%d", VFRouteDescription(), boosted ? 1 : 0);
   p.delegate = self;
   p.volume = 1.0;
   [p prepareToPlay];
