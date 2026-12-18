@@ -61,6 +61,20 @@ App 侧语音相关源码（`VoiceChannel.swift`、`speech_audio.dart` 等）与
 补充 connect / schedule / play 各环节日志，便于从 `tmp/dshVoiceFix.log` 判断
 插件是否加载、缓冲是否转换、播放是否被调用。
 
+## 1.3.0（修复 2.1 静音根因）
+
+实测日志（2.1.0）显示：每次通话只入队了第一句的 8640 帧（0.36 s），之后不再有
+缓冲，`play()` 也不完成，播放永远是静音。根因与 issue #3888 里第 3 条一致：
+通话启动时 `VoiceChannel.startCall` 只装了麦克风 tap 就 `engine.start()`，第一句
+回复才调用 `engine.connect(player, to: mainMixerNode, ...)`；已运行的引擎不会给
+后挂的 player 分配 IO 周期，`play()` 抛 `_player_did_not_see_an_IO_cycle` 或干脆
+不渲染（完成回调不触发，Dart 侧 `pending` 不减少，后续音频不再写入）。
+
+1.3.0 的修法：hook `-[AVAudioEngine startAndReturnError:]`，在 engine start **之前**
+扫描 `attachedNodes`，把已 attach 的 `AVAudioPlayerNode` 先连到 `mainMixerNode`
+（格式取混音器当前输出格式）；之后 App 在 `open()` 里再做 connect 时直接跳过，
+不改动运行中的音频图。这样 player 从一开始就在引擎图里，能拿到 IO 周期正常出声。
+
 卸载：TrollFools 里点「移除」对应 dylib，或重装 App。
 
 ## 说明

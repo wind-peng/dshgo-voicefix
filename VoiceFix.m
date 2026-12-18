@@ -27,16 +27,31 @@
 #import <Foundation/Foundation.h>
 #import <AVFAudio/AVFAudio.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <math.h>
 #import <dlfcn.h>
 #import <unistd.h>
 #import <string.h>
 
 static NSString *const kVFMarkerName = @"dshVoiceFix.log";
-static const char *kVFVersion = "1.2.0";
+static const char *kVFVersion = "1.3.0";
 
 static int gVFConvertLogs = 0;
 static int gVFPlayLogs = 0;
+
+// 记录 player 是否已经连到某个 engine 的混音器，避免重复 connect。
+static const void *kVFConnectedEngineKey = &kVFConnectedEngineKey;
+
+static BOOL VFIsPlayerConnectedTo(AVAudioNode *player, AVAudioEngine *engine) {
+  if (!player || !engine) return NO;
+  return objc_getAssociatedObject(player, kVFConnectedEngineKey) == (__bridge id)engine;
+}
+
+static void VFSetPlayerConnectedTo(AVAudioNode *player, AVAudioEngine *engine) {
+  if (!player) return;
+  objc_setAssociatedObject(player, kVFConnectedEngineKey, (__bridge id)engine,
+                           OBJC_ASSOCIATION_ASSIGN);
+}
 
 static void VFLog(NSString *fmt, ...) {
   va_list ap;
@@ -170,6 +185,14 @@ static AVAudioFormat *VFResolveConnectFormat(AVAudioEngine *engine, AVAudioNode 
 
 static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNode *n2,
                        AVAudioFormat *format) {
+  BOOL isPlayer = [n1 isKindOfClass:objc_getClass("AVAudioPlayerNode")];
+  BOOL intoMixer = (n2 == self.mainMixerNode);
+  if (isPlayer && intoMixer && VFIsPlayerConnectedTo(n1, self)) {
+    VFLog(@"player 已在 engine start 前连到混音器，跳过重复 connect（入参 %@）",
+          VFDescribeFormat(format));
+    return;
+  }
+
   AVAudioFormat *use = format;
   @try {
     use = VFResolveConnectFormat(self, n2, format);
@@ -179,8 +202,9 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
 
   @try {
     gOrigConnect(self, _cmd, n1, n2, use);
-    if ([n1 isKindOfClass:objc_getClass("AVAudioPlayerNode")] && n2 == self.mainMixerNode) {
+    if (isPlayer && intoMixer) {
       gLastPlayerFormat = use;
+      VFSetPlayerConnectedTo(n1, self);
     }
     return;
   } @catch (NSException *e) {
@@ -191,7 +215,8 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
     @try {
       gOrigConnect(self, _cmd, n1, n2, nil);
       VFLog(@"connect 用 nil 格式重试成功");
-      if ([n1 isKindOfClass:objc_getClass("AVAudioPlayerNode")] && n2 == self.mainMixerNode) {
+      if (isPlayer && intoMixer) {
+        VFSetPlayerConnectedTo(n1, self);
         @try {
           gLastPlayerFormat = [n1 outputFormatForBus:0];
         } @catch (__unused NSException *e2) {
@@ -212,6 +237,13 @@ static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNo
 
 static void vf_connectBus(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNode *n2,
                           AVAudioNodeBus fromBus, AVAudioNodeBus toBus, AVAudioFormat *format) {
+  BOOL isPlayer = [n1 isKindOfClass:objc_getClass("AVAudioPlayerNode")];
+  BOOL intoMixer = (n2 == self.mainMixerNode);
+  if (isPlayer && intoMixer && VFIsPlayerConnectedTo(n1, self)) {
+    VFLog(@"player 已预连，跳过重复 connectBus（入参 %@）", VFDescribeFormat(format));
+    return;
+  }
+
   AVAudioFormat *use = format;
   @try {
     use = VFResolveConnectFormat(self, n2, format);
@@ -221,6 +253,10 @@ static void vf_connectBus(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudi
 
   @try {
     gOrigConnectBus(self, _cmd, n1, n2, fromBus, toBus, use);
+    if (isPlayer && intoMixer) {
+      gLastPlayerFormat = use;
+      VFSetPlayerConnectedTo(n1, self);
+    }
     return;
   } @catch (NSException *e) {
     VFLog(@"connectBus 抛异常: %@", e.reason);
@@ -229,6 +265,9 @@ static void vf_connectBus(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudi
   @try {
     gOrigConnectBus(self, _cmd, n1, n2, fromBus, toBus, nil);
     VFLog(@"connectBus 用 nil 格式重试成功");
+    if (isPlayer && intoMixer) {
+      VFSetPlayerConnectedTo(n1, self);
+    }
     return;
   } @catch (NSException *e2) {
     VFLog(@"connectBus nil 重试失败: %@", e2.reason);
@@ -245,9 +284,73 @@ static void vf_connectBus(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudi
 
 static BOOL (*gOrigStart)(id, SEL, NSError **);
 
+// 通话流程里 engine 先带着麦克风 tap 启动，第一句回复才去 connect player；
+// 已运行的引擎不会给后挂的 player 分配 IO 周期，play() 要么抛
+// _player_did_not_see_an_IO_cycle，要么不渲染、完成回调永不触发，听不到声音。
+// 解决：engine start 之前，把已 attach 的 AVAudioPlayerNode 先连到 mainMixerNode。
+static void VFPreparePlayersBeforeStart(AVAudioEngine *engine) {
+  Class playerCls = objc_getClass("AVAudioPlayerNode");
+  if (!playerCls || !gOrigConnect) return;
+
+  NSSet *nodes = nil;
+  @try {
+    SEL sel = NSSelectorFromString(@"attachedNodes");
+    if ([engine respondsToSelector:sel]) {
+      nodes = ((NSSet * (*)(id, SEL))objc_msgSend)(engine, sel);
+    }
+  } @catch (NSException *e) {
+    VFLog(@"取 attachedNodes 失败: %@", e.reason);
+  }
+  if (![nodes isKindOfClass:[NSSet class]] && ![nodes isKindOfClass:[NSArray class]]) return;
+
+  for (id node in nodes) {
+    if (![node isKindOfClass:playerCls]) continue;
+
+    AVAudioFormat *hw = nil;
+    @try {
+      hw = [engine.mainMixerNode outputFormatForBus:0];
+    } @catch (__unused NSException *e) {
+    }
+    if (!VFFormatUsable(hw)) {
+      @try {
+        hw = [engine.outputNode inputFormatForBus:0];
+      } @catch (__unused NSException *e) {
+      }
+    }
+    if (!VFFormatUsable(hw)) {
+      hw = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:48000 channels:1];
+    }
+
+    if (VFIsPlayerConnectedTo(node, engine)) {
+      @try {
+        [engine disconnectNodeOutput:node];
+      } @catch (NSException *e) {
+        VFLog(@"预连前断开 player 失败: %@", e.reason);
+      }
+    }
+    @try {
+      gOrigConnect(engine, @selector(connect:to:format:), node, engine.mainMixerNode, hw);
+      VFSetPlayerConnectedTo(node, engine);
+      gLastPlayerFormat = hw;
+      VFLog(@"engine start 前预连 player -> 混音器 %@", VFDescribeFormat(hw));
+    } @catch (NSException *e) {
+      VFLog(@"engine start 前预连 player 失败: %@ / %@", e.name, e.reason);
+    }
+  }
+}
+
 static BOOL vf_start(AVAudioEngine *self, SEL _cmd, NSError **error) {
   @try {
-    return gOrigStart(self, _cmd, error);
+    if (![self isRunning]) VFPreparePlayersBeforeStart(self);
+  } @catch (NSException *e) {
+    VFLog(@"start 前预连流程抛异常: %@", e.reason);
+  }
+  @try {
+    BOOL ok = gOrigStart(self, _cmd, error);
+    VFLog(@"engine start %@%@", ok ? @"成功" : @"返回NO",
+          (error && *error) ? [NSString stringWithFormat:@" err=%@", (*error).localizedDescription]
+                            : @"");
+    return ok;
   } @catch (NSException *e) {
     VFLog(@"engine start 抛异常: %@", e.reason);
     if (error) {
