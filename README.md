@@ -49,7 +49,17 @@ GitHub Actions `macos-15-intel` runner，iPhoneOS SDK，`clang -arch arm64 -dyna
 4. 重新打开 dsh-Go，拨一次语音通话。
 
 确认生效：App 沙盒 `tmp/dshVoiceFix.log` 里出现
-`TrollVoiceFix 1.1.0 已加载` 和 `connect 格式改写 16000Hz/1ch → 48000Hz/2ch`。
+`TrollVoiceFix 1.2.0 已加载` 和 `connect 混音器: 入参 24000Hz/1ch/fmt1i -> 采用 48000Hz/1ch/fmt3p`（具体数值以实际为准）。
+
+## 1.2.0（适配 dsh-Go 2.1）
+
+App 侧语音相关源码（`VoiceChannel.swift`、`speech_audio.dart` 等）与 1.9.2 一致，
+但 2.1 上出现「不崩也没声音」。1.2.0 修掉 1.1.1 的一个判据缺陷：`VFFixBuffer`
+原先只比较采样率和声道数，当 TTS 格式与节点格式同为 48 kHz 单声道、仅公共格式
+不同（Int16 对 Float32）时被误判为「无需转换」，原样 `scheduleBuffer` 抛异常后
+被吞掉，表现就是静音；现在四项全比（采样率、声道、公共格式、是否交织）。同时
+补充 connect / schedule / play 各环节日志，便于从 `tmp/dshVoiceFix.log` 判断
+插件是否加载、缓冲是否转换、播放是否被调用。
 
 卸载：TrollFools 里点「移除」对应 dylib，或重装 App。
 

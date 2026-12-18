@@ -33,7 +33,10 @@
 #import <string.h>
 
 static NSString *const kVFMarkerName = @"dshVoiceFix.log";
-static const char *kVFVersion = "1.1.1";
+static const char *kVFVersion = "1.2.0";
+
+static int gVFConvertLogs = 0;
+static int gVFPlayLogs = 0;
 
 static void VFLog(NSString *fmt, ...) {
   va_list ap;
@@ -73,16 +76,21 @@ static BOOL VFFormatUsable(AVAudioFormat *f) {
   return f != nil && f.sampleRate > 0 && f.channelCount > 0;
 }
 
+// 采样率、声道数、公共格式、是否交织，四项全同才能直接入队；
+// 只看采样率和声道会漏掉 Int16 vs Float32 的差别（同样 48k/1ch 也放不出声）。
+static BOOL VFFormatsEqual(AVAudioFormat *a, AVAudioFormat *b) {
+  if (!a || !b) return NO;
+  return a.sampleRate == b.sampleRate && a.channelCount == b.channelCount &&
+         a.commonFormat == b.commonFormat && a.isInterleaved == b.isInterleaved;
+}
+
 // 把 src 转成 dst 的格式；不需要转或转换失败时原样返回，让上层继续降级而不是崩溃。
 static AVAudioPCMBuffer *VFConvertBuffer(AVAudioPCMBuffer *src, AVAudioFormat *dst) {
   if (!src || !VFFormatUsable(dst) || src.frameLength == 0) return src;
 
   AVAudioFormat *sf = src.format;
   if (!VFFormatUsable(sf)) return src;
-  if (sf.sampleRate == dst.sampleRate && sf.channelCount == dst.channelCount &&
-      sf.commonFormat == dst.commonFormat && sf.isInterleaved == dst.isInterleaved) {
-    return src;
-  }
+  if (VFFormatsEqual(sf, dst)) return src;
 
   @try {
     AVAudioConverter *conv = [[AVAudioConverter alloc] initFromFormat:sf toFormat:dst];
@@ -150,13 +158,14 @@ static AVAudioFormat *VFResolveConnectFormat(AVAudioEngine *engine, AVAudioNode 
   } @catch (NSException *e) {
     VFLog(@"取混音器输出格式失败: %@", e.reason);
   }
-  if (!VFFormatUsable(hw)) return format;
-
-  if (hw.sampleRate != format.sampleRate || hw.channelCount != format.channelCount) {
-    VFLog(@"connect 格式改写 %@ -> 混音器 %@", VFDescribeFormat(format), VFDescribeFormat(hw));
-    return hw;
+  if (!VFFormatUsable(hw)) {
+    VFLog(@"混音器输出格式不可用 %@，保留原格式 %@", VFDescribeFormat(hw),
+          VFDescribeFormat(format));
+    return format;
   }
-  return format;
+
+  VFLog(@"connect 混音器: 入参 %@ -> 采用 %@", VFDescribeFormat(format), VFDescribeFormat(hw));
+  return hw;
 }
 
 static void vf_connect(AVAudioEngine *self, SEL _cmd, AVAudioNode *n1, AVAudioNode *n2,
@@ -274,14 +283,31 @@ static AVAudioPCMBuffer *VFFixBuffer(AVAudioPlayerNode *node, AVAudioPCMBuffer *
   @try {
     AVAudioFormat *dst = [node outputFormatForBus:0];
     if (!VFFormatUsable(dst)) dst = gLastPlayerFormat;
-    if (!VFFormatUsable(dst)) return buf;
-    if (dst.sampleRate == buf.format.sampleRate && dst.channelCount == buf.format.channelCount) {
+    if (!VFFormatUsable(dst)) {
+      if (gVFConvertLogs < 40) {
+        gVFConvertLogs++;
+        VFLog(@"节点输出格式不可用，buffer 原样入队 %@", VFDescribeFormat(buf.format));
+      }
+      return buf;
+    }
+    if (VFFormatsEqual(dst, buf.format)) {
+      if (gVFConvertLogs < 40) {
+        gVFConvertLogs++;
+        VFLog(@"buffer 与节点格式一致 %@ (%u 帧)，直接入队", VFDescribeFormat(buf.format),
+              (unsigned)buf.frameLength);
+      }
       return buf;
     }
     AVAudioPCMBuffer *converted = VFConvertBuffer(buf, dst);
-    if (converted != buf) {
-      VFLog(@"buffer 转换 %@ -> %@ (%u -> %u 帧)", VFDescribeFormat(buf.format),
-            VFDescribeFormat(dst), (unsigned)buf.frameLength, (unsigned)converted.frameLength);
+    if (gVFConvertLogs < 60) {
+      gVFConvertLogs++;
+      if (converted != buf) {
+        VFLog(@"buffer 转换 %@ -> %@ (%u -> %u 帧)", VFDescribeFormat(buf.format),
+              VFDescribeFormat(dst), (unsigned)buf.frameLength, (unsigned)converted.frameLength);
+      } else {
+        VFLog(@"buffer 转换失败，只能原样入队 %@（节点要 %@）", VFDescribeFormat(buf.format),
+              VFDescribeFormat(dst));
+      }
     }
     return converted;
   } @catch (NSException *e) {
@@ -368,6 +394,33 @@ static void vf_sched4(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, AV
 
 #pragma mark - 安装
 
+static void (*gOrigPlay)(id, SEL);
+static void (*gOrigPlayAt)(id, SEL, AVAudioTime *);
+
+static void vf_play(AVAudioPlayerNode *self, SEL _cmd) {
+  @try {
+    gOrigPlay(self, _cmd);
+    if (gVFPlayLogs < 30) {
+      gVFPlayLogs++;
+      VFLog(@"player play 节点格式 %@", VFDescribeFormat([self outputFormatForBus:0]));
+    }
+  } @catch (NSException *e) {
+    VFLog(@"player play 抛异常: %@", e.reason);
+  }
+}
+
+static void vf_playAt(AVAudioPlayerNode *self, SEL _cmd, AVAudioTime *when) {
+  @try {
+    gOrigPlayAt(self, _cmd, when);
+    if (gVFPlayLogs < 30) {
+      gVFPlayLogs++;
+      VFLog(@"player playAtTime 节点格式 %@", VFDescribeFormat([self outputFormatForBus:0]));
+    }
+  } @catch (NSException *e) {
+    VFLog(@"player playAtTime 抛异常: %@", e.reason);
+  }
+}
+
 static BOOL VFSwizzle(Class cls, SEL sel, IMP replacement, void **outOriginal) {
   if (!cls || !sel) return NO;
   Method m = class_getInstanceMethod(cls, sel);
@@ -407,6 +460,10 @@ static BOOL VFInstall(void) {
                         @selector(scheduleBuffer:atTime:options:completionCallbackType:completionHandler:),
                         (IMP)vf_sched4, (void **)&gSched4);
     VFLog(@"AVAudioPlayerNode hook sched1=%d sched2=%d sched3=%d sched4=%d", s1, s2, s3, s4);
+    BOOL p1 = VFSwizzle(playerCls, @selector(play), (IMP)vf_play, (void **)&gOrigPlay);
+    BOOL p2 = VFSwizzle(playerCls, @selector(playAtTime:), (IMP)vf_playAt,
+                        (void **)&gOrigPlayAt);
+    VFLog(@"AVAudioPlayerNode hook play=%d playAtTime=%d", p1, p2);
     ok = ok && s2;
   } else {
     VFLog(@"找不到 AVAudioPlayerNode");
