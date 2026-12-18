@@ -34,7 +34,7 @@
 #import <string.h>
 
 static NSString *const kVFMarkerName = @"dshVoiceFix.log";
-static const char *kVFVersion = "1.3.0";
+static const char *kVFVersion = "1.4.0";
 
 static int gVFConvertLogs = 0;
 static int gVFPlayLogs = 0;
@@ -495,6 +495,347 @@ static void vf_sched4(AVAudioPlayerNode *self, SEL _cmd, AVAudioPCMBuffer *b, AV
   }
 }
 
+
+#pragma mark - 外部语音（dsh/companion_voice）通话旁路
+
+static BOOL VFSwizzle(Class cls, SEL sel, IMP replacement, void **outOriginal);
+
+// 2.1 的 IOSCompanionVoice 在通话中会被 IOSAudioSessionCoordinator 以 .companion
+// 角色被 .call 组挡住（issue #3888），外部 TTS 永远报 audio/busy，听不到回复。
+// 这里在通话进行中直接接手 Flutter 的 dsh/companion_voice 方法调用：
+//   play  -> 用 AVAudioPlayer 播放 Dart 已下载好的音频文件
+//   speak -> 用 AVSpeechSynthesizer 读出系统语音（回退/系统音源）
+//   ready/stop -> 直接答复并管理状态
+// 并通过同一个 channel 回发 start/range/done/stopped/error 事件给 Dart。
+
+#import <AVFAudio/AVFAudio.h>
+
+typedef void (^VFFlutterResult)(id _Nullable result);
+typedef void (^VFFlutterHandler)(id _Nullable call, VFFlutterResult _Nullable result);
+
+@interface VFCompanionBridge : NSObject <AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate>
+@property (nonatomic, weak) id channel;
+@property (nonatomic, strong) AVAudioPlayer *player;
+@property (nonatomic, copy) NSString *playerID;
+@property (nonatomic, strong) AVSpeechSynthesizer *synth;
+@property (nonatomic, copy) NSString *speechID;
+@property (nonatomic, copy) NSString *language;
++ (instancetype)shared;
+- (BOOL)handleCall:(id)call result:(VFFlutterResult)result;
+- (void)stopAllQuiet;
+@end
+
+static BOOL VFCallIsActive(void) {
+  @try {
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    return s.category == AVAudioSessionCategoryPlayAndRecord &&
+           s.mode == AVAudioSessionModeVoiceChat;
+  } @catch (__unused NSException *e) {
+    return NO;
+  }
+}
+
+static id VFChannelName(id channel) {
+  @try {
+    return [channel valueForKey:@"name"];
+  } @catch (__unused NSException *e) {
+    return nil;
+  }
+}
+
+@implementation VFCompanionBridge
+
++ (instancetype)shared {
+  static VFCompanionBridge *one;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ one = [[VFCompanionBridge alloc] init]; });
+  return one;
+}
+
+- (id)valueOfCall:(id)call selector:(SEL)sel {
+  if (!call) return nil;
+  @try {
+    return ((id (*)(id, SEL))objc_msgSend)(call, sel);
+  } @catch (__unused NSException *e) {
+    return nil;
+  }
+}
+
+- (void)emit:(NSString *)type id:(NSString *)pid extra:(NSDictionary *)extra {
+  if (pid.length == 0) return;
+  void (^send)(void) = ^{
+    id channel = self.channel;
+    if (!channel) return;
+    NSMutableDictionary *ev = [NSMutableDictionary dictionaryWithDictionary:extra ?: @{}];
+    ev[@"type"] = type;
+    ev[@"id"] = pid;
+    ((void (*)(id, SEL, NSString *, id))objc_msgSend)(
+        channel, sel_registerName("invokeMethod:arguments:"), @"event", ev);
+  };
+  if ([NSThread isMainThread]) {
+    send();
+  } else {
+    dispatch_async(dispatch_get_main_queue(), send);
+  }
+}
+
+- (void)stopPlayerEmitting:(BOOL)emitting {
+  AVAudioPlayer *p = self.player;
+  NSString *pid = self.playerID;
+  self.player = nil;
+  self.playerID = nil;
+  if (p) {
+    p.delegate = nil;
+    [p stop];
+  }
+  if (emitting && pid.length) [self emit:@"stopped" id:pid extra:nil];
+}
+
+- (void)stopSynthEmitting:(BOOL)emitting {
+  AVSpeechSynthesizer *sy = self.synth;
+  NSString *sid = self.speechID;
+  self.speechID = nil;
+  if (sy) {
+    sy.delegate = nil;
+    if (sy.isSpeaking) [sy stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
+    sy.delegate = self;
+  }
+  if (emitting && sid.length) [self emit:@"stopped" id:sid extra:nil];
+}
+
+- (void)stopAllQuiet {
+  [self stopPlayerEmitting:NO];
+  [self stopSynthEmitting:NO];
+}
+
+- (BOOL)handlePlay:(NSDictionary *)args result:(VFFlutterResult)result {
+  NSString *pid = [args[@"id"] isKindOfClass:[NSString class]] ? args[@"id"] : nil;
+  NSString *path = [args[@"path"] isKindOfClass:[NSString class]] ? args[@"path"] : nil;
+  if (pid.length == 0 || path.length == 0) {
+    result(@NO);
+    return YES;
+  }
+  [self stopPlayerEmitting:YES];
+  [self stopSynthEmitting:YES];
+
+  NSError *err = nil;
+  AVAudioPlayer *p = nil;
+  @try {
+    NSURL *url = [NSURL fileURLWithPath:path];
+    p = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:&err];
+  } @catch (NSException *e) {
+    VFLog(@"外部语音 AVAudioPlayer 初始化异常: %@", e.reason);
+  }
+  if (!p) {
+    VFLog(@"外部语音打不开文件 %@ err=%@", path.lastPathComponent, err.localizedDescription);
+    result(@NO);
+    return YES;
+  }
+  p.delegate = self;
+  p.volume = 1.0;
+  [p prepareToPlay];
+  BOOL started = NO;
+  @try {
+    started = [p play];
+  } @catch (NSException *e) {
+    VFLog(@"外部语音 AVAudioPlayer play 异常: %@", e.reason);
+  }
+  if (!started) {
+    VFLog(@"外部语音 AVAudioPlayer play 返回 NO: %@", path.lastPathComponent);
+    result(@NO);
+    return YES;
+  }
+  self.player = p;
+  self.playerID = pid;
+  VFLog(@"外部语音 play 接手 id=%@ 时长=%.2fs", pid, p.duration);
+  result(@YES);
+  [self emit:@"start" id:pid extra:nil];
+  return YES;
+}
+
+- (BOOL)handleSpeak:(NSDictionary *)args result:(VFFlutterResult)result {
+  NSString *sid = [args[@"id"] isKindOfClass:[NSString class]] ? args[@"id"] : nil;
+  NSString *text = [args[@"text"] isKindOfClass:[NSString class]] ? args[@"text"] : nil;
+  if (sid.length == 0 || text.length == 0) {
+    result(@NO);
+    return YES;
+  }
+  BOOL flush = [args[@"flush"] isKindOfClass:[NSNumber class]] ? [args[@"flush"] boolValue] : NO;
+  double rateMul = [args[@"rate"] isKindOfClass:[NSNumber class]] ? [args[@"rate"] doubleValue] : 1.0;
+  double pitch = [args[@"pitch"] isKindOfClass:[NSNumber class]] ? [args[@"pitch"] doubleValue] : 1.0;
+
+  if (flush || (self.synth && self.synth.isSpeaking)) {
+    [self stopSynthEmitting:YES];
+  }
+  AVSpeechUtterance *utt = [AVSpeechUtterance speechUtteranceWithString:text];
+  @try {
+    NSString *lang = self.language.length ? self.language : @"zh-CN";
+    utt.voice = [AVSpeechSynthesisVoice voiceWithLanguage:lang];
+    float rate = AVSpeechUtteranceDefaultSpeechRate * (float)rateMul;
+    if (rate < AVSpeechUtteranceMinimumSpeechRate) rate = AVSpeechUtteranceMinimumSpeechRate;
+    if (rate > AVSpeechUtteranceMaximumSpeechRate) rate = AVSpeechUtteranceMaximumSpeechRate;
+    utt.rate = rate;
+    utt.pitchMultiplier = (float)pitch;
+  } @catch (__unused NSException *e) {
+  }
+
+  if (!self.synth) {
+    self.synth = [[AVSpeechSynthesizer alloc] init];
+    self.synth.delegate = self;
+    if (@available(iOS 13.0, *)) {
+      self.synth.usesApplicationAudioSession = YES;
+    }
+  }
+  self.speechID = sid;
+  VFLog(@"外部语音 speak 接手 id=%@ 字数=%lu", sid, (unsigned long)text.length);
+  result(@YES);
+  @try {
+    [self.synth speakUtterance:utt];
+  } @catch (NSException *e) {
+    VFLog(@"外部语音 speak 异常: %@", e.reason);
+    self.speechID = nil;
+    [self emit:@"error" id:sid extra:nil];
+  }
+  return YES;
+}
+
+- (BOOL)handleCall:(id)call result:(VFFlutterResult)result {
+  if (!call) return NO;
+  NSString *method = [self valueOfCall:call selector:sel_registerName("method")];
+  id args = [self valueOfCall:call selector:sel_registerName("arguments")];
+  if (![method isKindOfClass:[NSString class]]) return NO;
+  if (![args isKindOfClass:[NSDictionary class]]) args = @{};
+
+  if ([method isEqualToString:@"ready"]) {
+    NSString *lang = [args[@"language"] isKindOfClass:[NSString class]] ? args[@"language"] : @"zh-CN";
+    self.language = lang;
+    VFLog(@"外部语音 ready 接手 language=%@", lang);
+    result(@YES);
+    return YES;
+  }
+  if ([method isEqualToString:@"play"]) return [self handlePlay:args result:result];
+  if ([method isEqualToString:@"speak"]) return [self handleSpeak:args result:result];
+  if ([method isEqualToString:@"stop"]) {
+    [self stopPlayerEmitting:YES];
+    [self stopSynthEmitting:YES];
+    result(nil);
+    return YES;
+  }
+  return NO;
+}
+
+#pragma mark AVAudioPlayerDelegate
+
+- (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+  if (player != self.player) return;
+  NSString *pid = self.playerID;
+  self.player = nil;
+  self.playerID = nil;
+  player.delegate = nil;
+  VFLog(@"外部语音 %@ 播放结束 successful=%d", pid, flag ? 1 : 0);
+  [self emit:flag ? @"done" : @"error" id:pid extra:nil];
+}
+
+- (void)audioPlayerDecodeErrorDidOccur:(AVAudioPlayer *)player error:(NSError *)error {
+  if (player != self.player) return;
+  NSString *pid = self.playerID;
+  self.player = nil;
+  self.playerID = nil;
+  player.delegate = nil;
+  VFLog(@"外部语音解码错误: %@", error.localizedDescription);
+  [self emit:@"error" id:pid extra:@{@"code": @"decoder"}];
+}
+
+#pragma mark AVSpeechSynthesizerDelegate
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+    didStartSpeechUtterance:(AVSpeechUtterance *)utterance {
+  if (synthesizer != self.synth || self.speechID.length == 0) return;
+  [self emit:@"start" id:self.speechID extra:nil];
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+ willSpeakRangeOfSpeechString:(NSRange)characterRange
+                    utterance:(AVSpeechUtterance *)utterance {
+  if (synthesizer != self.synth || self.speechID.length == 0) return;
+  [self emit:@"range" id:self.speechID
+        extra:@{@"start": @(characterRange.location),
+                @"end": @(characterRange.location + characterRange.length)}];
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+    didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
+  if (synthesizer != self.synth) return;
+  NSString *sid = self.speechID;
+  self.speechID = nil;
+  VFLog(@"外部语音 speak 结束 id=%@", sid);
+  [self emit:@"done" id:sid extra:nil];
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer
+    didCancelSpeechUtterance:(AVSpeechUtterance *)utterance {
+  if (synthesizer != self.synth) return;
+  NSString *sid = self.speechID;
+  if (sid.length == 0) return;
+  self.speechID = nil;
+  [self emit:@"stopped" id:sid extra:nil];
+}
+
+@end
+
+static void (*gOrigSetMethodCallHandler)(id, SEL, id);
+
+static void vf_setMethodCallHandler(id self, SEL _cmd, id handler) {
+  NSString *name = VFChannelName(self);
+  if ([name isEqualToString:@"dsh/companion_voice"] && handler) {
+    VFCompanionBridge *bridge = [VFCompanionBridge shared];
+    bridge.channel = self;
+    id orig = handler;
+    VFFlutterHandler wrapped = ^(id call, VFFlutterResult result) {
+      @try {
+        if (VFCallIsActive()) {
+          if ([bridge handleCall:call result:result]) return;
+        } else {
+          [bridge stopAllQuiet];
+        }
+      } @catch (NSException *e) {
+        VFLog(@"外部语音旁路抛异常: %@", e.reason);
+      }
+      @try {
+        ((__bridge VFFlutterHandler)orig)(call, result);
+      } @catch (NSException *e) {
+        VFLog(@"原始 companion_voice handler 抛异常: %@", e.reason);
+        if (result) result(nil);
+      }
+    };
+    gOrigSetMethodCallHandler(self, _cmd, wrapped);
+    VFLog(@"已挂接 dsh/companion_voice 通话旁路");
+    return;
+  }
+  gOrigSetMethodCallHandler(self, _cmd, handler);
+}
+
+static BOOL gFlutterHookTried = NO;
+
+static void VFInstallFlutterHook(void) {
+  if (gFlutterHookTried) return;
+  Class mc = objc_getClass("FlutterMethodChannel");
+  if (!mc) return;
+  gFlutterHookTried = YES;
+  BOOL ok = VFSwizzle(mc, @selector(setMethodCallHandler:), (IMP)vf_setMethodCallHandler,
+                      (void **)&gOrigSetMethodCallHandler);
+  VFLog(@"FlutterMethodChannel hook setMethodCallHandler=%d", ok);
+}
+
+static void VFFlutterHookRetry(int attempt) {
+  VFInstallFlutterHook();
+  if (gFlutterHookTried || attempt >= 20) return;
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                 dispatch_get_main_queue(), ^{
+                   VFFlutterHookRetry(attempt + 1);
+                 });
+}
+
 #pragma mark - 安装
 
 static void (*gOrigPlay)(id, SEL);
@@ -596,4 +937,5 @@ __attribute__((constructor)) static void TrollVoiceFixInit(void) {
   VFLog(@"dlopen AVFAudio %s", h ? "ok" : "failed");
 
   if (!VFInstall()) VFRetry(0);
+  VFFlutterHookRetry(0);
 }
