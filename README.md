@@ -81,3 +81,18 @@ App 侧语音相关源码（`VoiceChannel.swift`、`speech_audio.dart` 等）与
 
 - 只 hook 系统 `AVFAudio` 的公开 ObjC 方法，不依赖 dsh-Go 的 Swift 符号名，App 小版本更新后一般仍然有效。
 - 有语音处理需求的其它场景（比如朗读）也会走同一套 hook，格式一致时原样放行，不做多余转换。
+
+## 1.4.0（通话中继续用外部 / 系统语音模型）
+
+dsh-Go 2.1 的 `IOSCompanionVoice` 在通话中申请 `.companion` 共享音频租约时，
+会被 `IOSAudioSessionCoordinator` 因 `.call` 角色挡住（上游 issue #3888），
+所以把朗读音源设成外部 TTS（OpenAI 兼容 / 预设 / 自定义）或系统语音时，
+通话里模型回复永远播不出来，只会听到 0.36 秒的「思考提示音」。
+
+1.4.0 在通话进行中（audio session 为 `playAndRecord` + `voiceChat`）挂接
+`-[FlutterMethodChannel setMethodCallHandler:]`，把 `dsh/companion_voice` 通道的
+`ready / play / speak / stop` 直接接管：
+- `play`：用 `AVAudioPlayer` 播放 Dart 已下载到沙盒的外部 TTS 音频文件（WAV/MP3）；
+- `speak`：用 `AVSpeechSynthesizer` 读系统语音（外部音源失败回退时也用这条）；
+- 按 Dart 侧协议回发 `start / range / done / stopped / error` 事件；
+- 非通话时原样交回 App 自带的原生实现，不影响伙伴小屋与普通朗读。
