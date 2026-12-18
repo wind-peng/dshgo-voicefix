@@ -44,12 +44,12 @@ static const void *kVFConnectedEngineKey = &kVFConnectedEngineKey;
 
 static BOOL VFIsPlayerConnectedTo(AVAudioNode *player, AVAudioEngine *engine) {
   if (!player || !engine) return NO;
-  return objc_getAssociatedObject(player, kVFConnectedEngineKey) == (__bridge id)engine;
+  return objc_getAssociatedObject(player, kVFConnectedEngineKey) == engine;
 }
 
 static void VFSetPlayerConnectedTo(AVAudioNode *player, AVAudioEngine *engine) {
   if (!player) return;
-  objc_setAssociatedObject(player, kVFConnectedEngineKey, (__bridge id)engine,
+  objc_setAssociatedObject(player, kVFConnectedEngineKey, engine,
                            OBJC_ASSOCIATION_ASSIGN);
 }
 
