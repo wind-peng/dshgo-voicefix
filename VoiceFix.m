@@ -783,14 +783,14 @@ static id VFChannelName(id channel) {
 
 @end
 
-static void (*gOrigSetMethodCallHandler)(id, SEL, id);
+static void (*gOrigSetMethodCallHandler)(id, SEL, VFFlutterHandler);
 
-static void vf_setMethodCallHandler(id self, SEL _cmd, id handler) {
+static void vf_setMethodCallHandler(id self, SEL _cmd, VFFlutterHandler handler) {
   NSString *name = VFChannelName(self);
   if ([name isEqualToString:@"dsh/companion_voice"] && handler) {
     VFCompanionBridge *bridge = [VFCompanionBridge shared];
     bridge.channel = self;
-    id orig = handler;
+    VFFlutterHandler orig = handler;
     VFFlutterHandler wrapped = ^(id call, VFFlutterResult result) {
       @try {
         if (VFCallIsActive()) {
@@ -802,7 +802,7 @@ static void vf_setMethodCallHandler(id self, SEL _cmd, id handler) {
         VFLog(@"外部语音旁路抛异常: %@", e.reason);
       }
       @try {
-        ((__bridge VFFlutterHandler)orig)(call, result);
+        orig(call, result);
       } @catch (NSException *e) {
         VFLog(@"原始 companion_voice handler 抛异常: %@", e.reason);
         if (result) result(nil);
